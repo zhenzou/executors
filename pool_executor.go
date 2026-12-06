@@ -3,6 +3,7 @@ package executors
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"github.com/panjf2000/ants/v2"
 )
@@ -30,16 +31,32 @@ func internalNewPoolExecutorService[T any](opts ..._PoolExecutorOption) *PoolExe
 	return &PoolExecutor[T]{
 		opts: opt,
 		pool: pool,
+		done: make(chan struct{}),
 	}
 }
 
 type PoolExecutor[T any] struct {
 	opts poolExecutorOptions
 	pool *ants.Pool
+
+	mu          sync.Mutex
+	closed      bool
+	active      sync.WaitGroup
+	done        chan struct{}
+	shutdownErr error
 }
 
 func (p *PoolExecutor[T]) Execute(r Runnable) error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return ErrShutdown
+	}
+	p.active.Add(1)
+	p.mu.Unlock()
+
 	err := p.pool.Submit(func() {
+		defer p.active.Done()
 		ctx, cancelFunc := p.newContext()
 		defer cancelFunc()
 		defer func() {
@@ -55,6 +72,7 @@ func (p *PoolExecutor[T]) Execute(r Runnable) error {
 		p.opts.Logger.Debug("submitted a new task")
 		return nil
 	}
+	defer p.active.Done()
 
 	p.opts.Logger.Debug("failed to submit task")
 
@@ -86,17 +104,22 @@ func (p *PoolExecutor[T]) SubmitFunc(fn func(ctx context.Context) (T, error)) (F
 }
 
 func (p *PoolExecutor[T]) Shutdown(ctx context.Context) error {
-	ch := make(chan struct{})
-	go func() {
-		p.pool.Release()
-		ch <- struct{}{}
-	}()
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
+		go func() {
+			p.shutdownErr = p.pool.ReleaseContext(context.Background())
+			p.active.Wait()
+			close(p.done)
+		}()
+	}
+	p.mu.Unlock()
 
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-ch:
-		return nil
+	case <-p.done:
+		return p.shutdownErr
 	}
 }
 

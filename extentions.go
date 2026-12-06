@@ -36,6 +36,9 @@ type DiscardRejectionPolicy struct {
 }
 
 func (d DiscardRejectionPolicy) RejectExecution(runnable Runnable, e Executor) error {
+	if future, ok := runnable.(interface{ completeError(error) }); ok {
+		future.completeError(ErrRejectedExecution)
+	}
 	return nil
 }
 

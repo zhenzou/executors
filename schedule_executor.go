@@ -8,9 +8,9 @@ import (
 	"time"
 
 	"github.com/aptible/supercronic/cronexpr"
-	gxtime "github.com/dubbogo/timer"
 
 	"github.com/zhenzou/executors/cron"
+	"github.com/zhenzou/executors/internal/timer"
 	"github.com/zhenzou/executors/routine"
 )
 
@@ -20,37 +20,22 @@ func NewPoolScheduleExecutor(opts ..._PoolExecutorOption) ScheduledExecutor {
 		PoolExecutor: executor,
 		dispatcher:   cron.NewDispatcher[Runnable](executor.opts.Logger),
 	}
-	scheduleExecutor.initTimerWheelOnce = sync.OnceFunc(scheduleExecutor.initTimerWheel)
 	return &scheduleExecutor
 }
 
 type PoolScheduleExecutor struct {
 	*PoolExecutor[any]
-	tw                 *gxtime.TimerWheel
-	initTimerWheelOnce func()
-	cronScheduleOnce   sync.Once
-	dispatcher         cron.Dispatcher[Runnable]
-}
-
-func (p *PoolScheduleExecutor) initTimerWheel() {
-	p.tw = gxtime.NewTimerWheel()
+	mu               sync.Mutex
+	closed           bool
+	tw               *timer.TimerWheel
+	cronScheduleOnce sync.Once
+	dispatcher       cron.Dispatcher[Runnable]
 }
 
 func (p *PoolScheduleExecutor) Schedule(r Runnable, delay time.Duration) (CancelFunc, error) {
 	p.opts.Logger.Debug("start to schedule new task", slog.Duration("delay", delay))
 
-	p.initTimerWheelOnce()
-
-	timer := p.tw.AfterFunc(delay, func() {
-		err := p.PoolExecutor.Execute(r)
-		if err != nil {
-			if errors.Is(err, ErrShutdown) {
-				return
-			}
-			p.opts.ErrorHandler.CatchError(r, err)
-		}
-	})
-	return timer.Stop, nil
+	return p.schedule(r, delay, 0)
 }
 
 func (p *PoolScheduleExecutor) ScheduleFunc(fn func(ctx context.Context), delay time.Duration) (CancelFunc, error) {
@@ -58,22 +43,29 @@ func (p *PoolScheduleExecutor) ScheduleFunc(fn func(ctx context.Context), delay 
 }
 
 func (p *PoolScheduleExecutor) ScheduleAtFixRate(r Runnable, period time.Duration) (CancelFunc, error) {
+	if period <= 0 {
+		return nil, ErrInvalidPeriod
+	}
 	p.opts.Logger.Debug("start to schedule new task at fix rate", slog.Duration("period", period))
+	return p.schedule(r, period, period)
+}
 
-	p.initTimerWheelOnce()
+func (p *PoolScheduleExecutor) schedule(r Runnable, delay, period time.Duration) (CancelFunc, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, ErrShutdown
+	}
+	if p.tw == nil {
+		p.tw = timer.NewTimerWheel(p.opts.Logger)
+	}
 
-	ticker := p.tw.TickFunc(period, func() {
-		p.opts.Logger.Debug("start to execute task at fix rate", slog.Duration("period", period))
-
+	return p.tw.Schedule(delay, period, func() {
 		err := p.PoolExecutor.Execute(r)
-		if err != nil {
-			if errors.Is(err, ErrShutdown) {
-				return
-			}
+		if err != nil && !errors.Is(err, ErrShutdown) {
 			p.opts.ErrorHandler.CatchError(r, err)
 		}
 	})
-	return ticker.Stop, nil
 }
 
 func (p *PoolScheduleExecutor) ScheduleFuncAtFixRate(fn func(ctx context.Context), delay time.Duration) (CancelFunc, error) {
@@ -91,6 +83,12 @@ func (p *PoolScheduleExecutor) ScheduleAtCronRate(r Runnable, rule CRONRule) (Ca
 	}
 
 	p.opts.Logger.Debug("start to schedule new task at cron rate", slog.Any("rule", rule))
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil, ErrShutdown
+	}
 
 	removeFunc := p.dispatcher.AddTask(r, expr, location)
 
@@ -124,17 +122,15 @@ func (p *PoolScheduleExecutor) dispatchCRON() {
 }
 
 func (p *PoolScheduleExecutor) Shutdown(ctx context.Context) error {
-	defer func() {
-		if p.tw != nil {
-			// wakeup tw
-			p.tw.Tick(1 * time.Millisecond)
-			p.tw.Close()
-		}
-	}()
-
-	defer func() {
+	p.mu.Lock()
+	if !p.closed {
+		p.closed = true
 		p.dispatcher.Shutdown()
-	}()
+		if p.tw != nil {
+			p.tw.Stop()
+		}
+	}
+	p.mu.Unlock()
 
 	return p.PoolExecutor.Shutdown(ctx)
 }

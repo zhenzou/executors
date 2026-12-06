@@ -3,7 +3,7 @@ package executors
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
+	"sync"
 )
 
 type ErrInvalidState struct {
@@ -22,6 +22,8 @@ func (e ErrInvalidState) Error() string {
 		return "state:canceled"
 	case _StateError:
 		return "state:error"
+	case _StateRunning:
+		return "state:running"
 	default:
 		return fmt.Sprintf("unknown state %d", e.state)
 	}
@@ -33,151 +35,152 @@ const (
 	_StateNormal
 	_StateCanceled
 	_StateError
+	_StateRunning
 )
 
 type FutureTask[T any] struct {
-	val        T
-	err        error
-	callable   Callable[T]
-	closeCh    chan struct{}
-	state      uint32
-	cancelFunc context.CancelFunc
-	thenFunc   ThenFunction[T]
-	catchFunc  CatchFunction
+	mu          sync.Mutex
+	val         T
+	err         error
+	callable    Callable[T]
+	closeCh     chan struct{}
+	state       uint32
+	cancelFunc  context.CancelFunc
+	thenFunc    ThenFunction[T]
+	catchFunc   CatchFunction
+	thenCalled  bool
+	catchCalled bool
+	thenErr     error
 }
 
 func NewFutureTask[T any](callable Callable[T]) *FutureTask[T] {
 	return &FutureTask[T]{
 		callable: callable,
 		closeCh:  make(chan struct{}),
-		state:    _StateNew,
 	}
 }
 
 // Run implement runnable
 func (f *FutureTask[T]) Run(ctx context.Context) {
+	f.mu.Lock()
 	if f.state != _StateNew {
+		f.mu.Unlock()
 		return
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	f.cancelFunc = cancel
+	f.state = _StateRunning
+	f.mu.Unlock()
+	defer cancel()
+	defer func() {
+		if cause := recover(); cause != nil {
+			f.completeError(ErrPanic{Cause: cause})
+			panic(cause)
+		}
+	}()
 
-	ctx, f.cancelFunc = context.WithCancel(ctx)
 	val, err := f.callable.Call(ctx)
 	if err != nil {
 		f.completeError(err)
 		return
 	}
-	f.completeValue(val)
+	f.complete(val, nil, _StateNormal)
 }
 
+// Get waits for the task result until ctx is done. Use Cancel to cancel the task.
 func (f *FutureTask[T]) Get(ctx context.Context) (T, error) {
 	if f.Completed() {
-		return f.report(atomic.LoadUint32(&f.state))
+		return f.val, f.err
 	}
 	select {
 	case <-ctx.Done():
-		f.cancelCallable()
-		return f.val, ctx.Err()
+		var zero T
+		return zero, ctx.Err()
 	case <-f.closeCh:
-		return f.report(atomic.LoadUint32(&f.state))
+		return f.val, f.err
 	}
 }
 
 func (f *FutureTask[T]) Then(thenFunc ThenFunction[T]) NotThenableFuture[T] {
+	f.mu.Lock()
 	f.thenFunc = thenFunc
-	if f.Completed() {
-		f.postComplete()
-	}
+	f.mu.Unlock()
+	f.postComplete()
 	return f
 }
 
 func (f *FutureTask[T]) Catch(catchFunc CatchFunction) NotChainableFuture[T] {
+	f.mu.Lock()
 	f.catchFunc = catchFunc
-	if f.Completed() {
-		f.postComplete()
-	}
+	f.mu.Unlock()
+	f.postComplete()
 	return f
 }
 
-func (f *FutureTask[T]) report(state uint32) (T, error) {
-	switch state {
-	case _StateNormal:
-		return f.val, nil
-	case _StateCanceled:
-		return f.val, ErrFutureCanceled
-	case _StateError:
-		return f.val, f.err
-	default:
-		panic(ErrInvalidState{state: f.state})
-	}
-}
-
-func (f *FutureTask[T]) completeValue(val T) {
-	state := &f.state
-	if atomic.CompareAndSwapUint32(state, _StateNew, _StateCompleting) {
-		f.val = val
-		atomic.StoreUint32(state, _StateNormal)
-		close(f.closeCh)
-		f.postComplete()
-	}
-}
-
 func (f *FutureTask[T]) completeError(err error) {
-	state := &f.state
-	if atomic.CompareAndSwapUint32(state, _StateNew, _StateCompleting) {
-		f.err = err
-		atomic.StoreUint32(state, _StateError)
-		close(f.closeCh)
-		f.postComplete()
+	var zero T
+	f.complete(zero, err, _StateError)
+}
+
+func (f *FutureTask[T]) complete(val T, err error, state uint32) bool {
+	f.mu.Lock()
+	if f.state != _StateNew && f.state != _StateRunning {
+		f.mu.Unlock()
+		return false
 	}
+	f.val, f.err, f.state = val, err, state
+	cancel := f.cancelFunc
+	close(f.closeCh)
+	f.mu.Unlock()
+	if state == _StateCanceled && cancel != nil {
+		cancel()
+	}
+	f.postComplete()
+	return true
 }
 
 func (f *FutureTask[T]) postComplete() {
-	if f.CompletedError() {
-		if f.catchFunc != nil {
-			f.catchFunc(f.err)
+	f.mu.Lock()
+	callbackErr := f.err
+	if f.state == _StateNormal {
+		if f.thenFunc != nil && !f.thenCalled {
+			then, val := f.thenFunc, f.val
+			f.thenCalled = true
+			f.mu.Unlock()
+			err := then(val)
+			f.mu.Lock()
+			f.thenErr = err
 		}
-	} else {
-		if f.thenFunc != nil {
-			err := f.thenFunc(f.val)
-			if err != nil && f.catchFunc != nil {
-				f.catchFunc(err)
-			}
-		}
+		callbackErr = f.thenErr
 	}
+	if callbackErr == nil || f.catchFunc == nil || f.catchCalled {
+		f.mu.Unlock()
+		return
+	}
+	catch := f.catchFunc
+	f.catchCalled = true
+	f.mu.Unlock()
+	catch(callbackErr)
 }
 
 func (f *FutureTask[T]) Cancel() bool {
-	if f.state != _StateNew {
-		return false
-	}
-	ok := atomic.CompareAndSwapUint32(&f.state, _StateNew, _StateCanceled)
-	if ok {
-		f.cancelCallable()
-		f.err = ErrFutureCanceled
-		close(f.closeCh)
-		f.postComplete()
-		return true
-	}
-	return false
-}
-
-func (f *FutureTask[T]) cancelCallable() {
-	if f.cancelFunc != nil {
-		f.cancelFunc()
-	}
+	var zero T
+	return f.complete(zero, ErrFutureCanceled, _StateCanceled)
 }
 
 func (f *FutureTask[T]) Canceled() bool {
-	state := atomic.LoadUint32(&f.state)
-	return state == _StateCanceled
+	return f.Completed() && f.state == _StateCanceled
 }
 
 func (f *FutureTask[T]) Completed() bool {
-	state := atomic.LoadUint32(&f.state)
-	return state >= _StateNormal
+	select {
+	case <-f.closeCh:
+		return true
+	default:
+		return false
+	}
 }
 
 func (f *FutureTask[T]) CompletedError() bool {
-	state := atomic.LoadUint32(&f.state)
-	return state != _StateNormal
+	return f.Completed() && f.err != nil
 }

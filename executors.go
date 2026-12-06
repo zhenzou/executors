@@ -12,6 +12,7 @@ var (
 	ErrShutdown            = errors.New("shutdown")
 	ErrInvalidCronExpr     = errors.New("invalid corn expr")
 	ErrInvalidCronTimezone = errors.New("invalid corn timezone")
+	ErrInvalidPeriod       = errors.New("schedule period must be positive")
 )
 
 type CancelFunc = func()
@@ -87,7 +88,9 @@ type ScheduledExecutor interface {
 	// ScheduleFunc run a one time func after delay duration.
 	ScheduleFunc(fn func(ctx context.Context), delay time.Duration) (CancelFunc, error)
 
-	// ScheduleAtFixRate schedule a periodic task in fixed rate from now.
+	// ScheduleAtFixRate schedules a periodic task at a positive fixed period.
+	// The timer has 10 ms resolution. A tick is skipped when the previous tick is
+	// still waiting to be submitted.
 	ScheduleAtFixRate(r Runnable, period time.Duration) (CancelFunc, error)
 
 	// ScheduleFuncAtFixRate schedule a periodic func in fixed rate from now.

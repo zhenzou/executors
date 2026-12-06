@@ -45,6 +45,9 @@ func (d *dispatcher[T]) AddTask(r T, expr *cronexpr.Expression, location *time.L
 
 	d.locker.Lock()
 	defer d.locker.Unlock()
+	if d.closed {
+		return func() {}
+	}
 
 	d.heap.Push(t)
 
@@ -56,6 +59,13 @@ func (d *dispatcher[T]) AddTask(r T, expr *cronexpr.Expression, location *time.L
 }
 
 func (d *dispatcher[T]) Shutdown() {
+	d.locker.Lock()
+	defer d.locker.Unlock()
+	if d.closed {
+		return
+	}
+	d.closed = true
+	d.heap = nil
 	close(d.close)
 	d.sleeper.Wakeup()
 }
@@ -67,6 +77,9 @@ func (d *dispatcher[T]) getRemoveFunc(t *task[T]) func() {
 func (d *dispatcher[T]) removeTask(t *task[T]) {
 	d.locker.Lock()
 	defer d.locker.Unlock()
+	if d.closed {
+		return
+	}
 
 	var tasks []*task[T]
 
@@ -98,7 +111,6 @@ func (d *dispatcher[T]) loopTakeReadyTask() {
 			case <-d.close:
 				d.logger.Info("dispatcher closed")
 				close(d.readyChan)
-				d.closed = true
 				return
 			default:
 				duration, take := d.takeReadyTask()
@@ -123,28 +135,43 @@ func getYieldDuration[T any](t *task[T]) time.Duration {
 // will return yield time if false
 // will return 0 if true
 func (d *dispatcher[T]) takeReadyTask() (time.Duration, bool) {
+	t, wait := d.nextReadyTask()
+	if t == nil {
+		return wait, false
+	}
+	select {
+	case <-d.close:
+		return 0, false
+	case d.readyChan <- t.Task:
+		return 0, true
+	}
+}
+
+func (d *dispatcher[T]) nextReadyTask() (*task[T], time.Duration) {
 	d.locker.Lock()
 	defer d.locker.Unlock()
+	if d.closed {
+		return nil, 0
+	}
 
 	t, ok := d.heap.Peek()
+	if !ok {
+		return nil, maxYieldDuration
+	}
 
+	ready := t.ready()
 	d.logger.Debug("peek task: ",
 		slog.Int("id", int(t.ID)),
 		slog.String("next_run_time", t.NextRunTime.String()),
-		slog.Bool("ready", t.ready()),
+		slog.Bool("ready", ready),
 	)
 
-	if !ok {
-		return maxYieldDuration, false
-	}
-	if !t.ready() {
-		return getYieldDuration(t), false
+	if !ready {
+		return nil, getYieldDuration(t)
 	}
 
 	_, _ = d.heap.Pop()
 	t.scheduleNextRun()
 	d.heap.Push(t)
-
-	d.readyChan <- t.Task
-	return 0, true
+	return t, 0
 }
